@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoRa Telemetry Monitor</title>
+<style>
+:root { font-family: system-ui, sans-serif; color: #142932; background: #eff4f3; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1080px; margin: auto; padding: 44px 24px 64px; }
+header { display: flex; gap: 22px; justify-content: space-between; align-items: end; flex-wrap: wrap; }
+h1 { font-size: clamp(2rem, 5vw, 3.2rem); letter-spacing: -.055em; margin: 0 0 8px; }
+h2 { margin: 0 0 12px; font-size: 1.12rem; }
+p { color: #4e656a; margin: 0; }
+label { display: grid; gap: 6px; font-size: .83rem; font-weight: 650; }
+select { font: inherit; padding: 9px 13px; border: 1px solid #abbcb8; border-radius: 7px; color: inherit; background: white; min-width: 140px; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; margin: 24px 0 14px; }
+.stat, .panel { background: #fff; border: 1px solid #d7e2de; border-radius: 12px; padding: 17px 20px; }
+.stat span { display: block; font-size: .82rem; color: #4e656a; }
+.stat strong { display: block; margin-top: 6px; font-size: 1.72rem; font-variant-numeric: tabular-nums; }
+.panel + .panel { margin-top: 14px; }
+canvas { display: block; width: 100%; height: 260px; }
+.legend { font-size: .86rem; margin-top: 7px; }
+.spike { color: #a73926; font-weight: 650; }
+.table-wrap { overflow: auto; }
+table { border-collapse: collapse; width: 100%; text-align: left; font-size: .9rem; }
+th, td { padding: 10px 8px; border-bottom: 1px solid #e0e8e6; white-space: nowrap; }
+th { color: #4e656a; font-weight: 650; }
+@media (max-width: 570px) { .stats { grid-template-columns: repeat(2,minmax(0,1fr)); } main { padding-inline: 14px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>LoRa Telemetry Monitor</h1><p>Explore packet delivery and temperature changes by device.</p></div>
+    <label>Device <select id="device"></select></label>
+  </header>
+  <p id="status" role="status">Loading packets…</p>
+  <div id="report" hidden>
+    <section class="stats" aria-label="Packet metrics">
+      <div class="stat"><span>Received</span><strong id="received"></strong></div>
+      <div class="stat"><span>Missing</span><strong id="missing"></strong></div>
+      <div class="stat"><span>Duplicates</span><strong id="duplicates"></strong></div>
+      <div class="stat"><span>Delivery rate</span><strong id="delivery"></strong></div>
+    </section>
+    <section class="panel">
+      <h2>Temperature by packet sequence</h2>
+      <canvas id="plot" role="img" aria-label="Temperature chart"></canvas>
+      <p class="legend">Line breaks mark missing packets. <span class="spike">Red points mark abrupt changes.</span></p>
+    </section>
+    <section class="panel">
+      <h2>Packet events</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Sequence</th><th scope="col">Time (UTC)</th><th scope="col">Event</th></tr></thead>
+        <tbody id="events"></tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+<script>
+const get = (id) => document.getElementById(id);
+const selector = get("device");
+let report;
+
+function plot(stats) {
+  const canvas = get("plot");
+  const bounds = canvas.getBoundingClientRect();
+  const dpi = window.devicePixelRatio || 1;
+  canvas.width = Math.round(bounds.width * dpi);
+  canvas.height = Math.round(bounds.height * dpi);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpi, dpi);
+  const width = bounds.width, height = bounds.height;
+  const padding = {left: 48, right: 15, top: 14, bottom: 31};
+  const packets = stats.packets;
+  const minSequence = packets[0].sequence;
+  const maxSequence = packets.at(-1).sequence;
+  let low = Infinity, high = -Infinity;
+  for (const packet of packets) {
+    low = Math.min(low, packet.temperature_c);
+    high = Math.max(high, packet.temperature_c);
+  }
+  const minTemp = Math.floor(low - 1);
+  const maxTemp = Math.ceil(high + 1);
+  const x = (sequence) => padding.left + (sequence - minSequence) / (maxSequence - minSequence || 1) * (width - padding.left - padding.right);
+  const y = (temperature) => height - padding.bottom - (temperature - minTemp) / (maxTemp - minTemp) * (height - padding.top - padding.bottom);
+  ctx.font = "11px system-ui";
+  ctx.fillStyle = "#466269";
+  ctx.strokeStyle = "#e0e8e6";
+  for (let n = 0; n <= 4; n++) {
+    const temp = minTemp + (maxTemp - minTemp) * n / 4;
+    ctx.fillText(temp.toFixed(1) + "°", 4, y(temp) + 3);
+    ctx.beginPath();
+    ctx.moveTo(padding.left, y(temp));
+    ctx.lineTo(width - padding.right, y(temp));
+    ctx.stroke();
+  }
+  const axisSteps = Math.min(5, maxSequence - minSequence);
+  ctx.textAlign = "center";
+  for (let n = 0; n <= axisSteps; n++) {
+    const seq = minSequence + Math.round((maxSequence - minSequence) * n / (axisSteps || 1));
+    ctx.fillText(String(seq), x(seq), height - 10);
+  }
+  ctx.strokeStyle = "#08796c";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  let prior;
+  for (const packet of packets) {
+    const position = [x(packet.sequence), y(packet.temperature_c)];
+    if (prior !== undefined && packet.sequence === prior + 1) ctx.lineTo(...position);
+    else ctx.moveTo(...position);
+    prior = packet.sequence;
+  }
+  ctx.stroke();
+  const spikes = new Set(stats.events.filter((event) => event.type === "spike").map((event) => event.sequence));
+  for (const packet of packets) {
+    ctx.fillStyle = spikes.has(packet.sequence) ? "#b9442c" : "#08796c";
+    ctx.beginPath();
+    ctx.arc(x(packet.sequence), y(packet.temperature_c), spikes.has(packet.sequence) ? 5 : 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  canvas.setAttribute("aria-label", "Temperature from " + low + " to " + high + " degrees Celsius. " + spikes.size + " abrupt changes.");
+}
+
+function render() {
+  const stats = report[selector.value];
+  for (const key of ["received", "missing", "duplicates"]) get(key).textContent = stats[key];
+  get("delivery").textContent = stats.delivery_pct.toFixed(1) + "%";
+  const body = get("events");
+  body.replaceChildren();
+  if (!stats.events.length) {
+    const cell = body.insertRow().insertCell();
+    cell.colSpan = 3;
+    cell.textContent = "No gaps or abrupt temperature changes.";
+  }
+  for (const event of stats.events) {
+    const row = body.insertRow();
+    row.insertCell().textContent = event.sequence;
+    row.insertCell().textContent = new Date(event.timestamp).toISOString().slice(0, 19).replace("T", " ");
+    const cell = row.insertCell();
+    if (event.type === "gap") {
+      cell.textContent = event.missing === 1 ? "Missing sequence " + event.from_sequence
+        : "Missing sequences " + event.from_sequence + " to " + event.to_sequence;
+    } else {
+      cell.textContent = "Temperature changed by " + event.change_c.toFixed(1) + " °C";
+      cell.className = "spike";
+    }
+  }
+  plot(stats);
+}
+
+async function load() {
+  try {
+    const response = await fetch("/api/telemetry");
+    if (!response.ok) throw new Error("Could not load packets.");
+    report = await response.json();
+    for (const device of Object.keys(report)) selector.add(new Option(device, device));
+    get("status").hidden = true;
+    get("report").hidden = false;
+    render();
+    selector.addEventListener("change", render);
+    window.addEventListener("resize", () => plot(report[selector.value]));
+  } catch (error) {
+    get("report").hidden = true;
+    get("status").hidden = false;
+    get("status").textContent = error.message;
+  }
+}
+load();
+</script>
+</body>
+</html>
